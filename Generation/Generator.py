@@ -15,6 +15,33 @@ import calendar
 
 from pathlib import Path
 
+"""
+This are Global Variables which define different Parameters of the Manifest and its Generation.
+
+PROJECT_ROOT: Root Directory
+DATA_DIR: the directory in tsib where fixed data is stored
+EPISCOPE_PATH: Where the episcope.csv is stored
+RESULTS_DIR: where the resulting generated H5 files are stored
+MANIFEST_PATH: where the generation manifest is stored
+
+SPLITS: The datasplitting is done on a Generation Level, this defines these splits and their ids
+HOLDOUT_REGIONS: Climate Regions to hold out from the train data for later testing of generalisation
+HOLDOUT_ARCHETYPES: Building Archetype to hold out from the train data for later testing of generalisation
+
+SPLIT_STRIDE, SEED_BASE, APP_SEED_BASE, WEATHER_SEED_BASE, NONFIXED_OFFSET: These are all different seeds for the 
+manifest generation that control different aspects of tsib and itts loadprofile generation
+
+FIXED_SEED_FRACTION: defines how many buildings with exactly the same parameters and seeds and just a different generation seed 
+exist in the datasplit, this is primarily done so that val, test etc. have runs that only differ in the generation seed
+so that they can be used to establish a noise baseline between to real runs that can be later used when comparing a real run
+and one from the diffusion model
+
+FAIL_LOG,STARTED_LOG: Logs of every started and failed run
+
+SFH_MAX_AREA: upper limit for SFH floor area since the epicsope data has some extremly high values that would skew the overall distribution
+EPISCOPE_META: data like floorarea, specific heatdemand from the reference episcope building, can be used later to compare with the generated building from tsib 
+"""
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 DATA_DIR = PROJECT_ROOT / "tsib" / "data"
@@ -35,7 +62,7 @@ SPLIT_STRIDE = 100000000
 SEED_BASE = 10000000
 APP_SEED_BASE = 20000000
 WEATHER_SEED_BASE = 30000000
-
+NONFIXED_OFFSET = 5000000
 
 FIXED_SEED_FRACTION = {
     "train": 0.2,
@@ -46,8 +73,6 @@ FIXED_SEED_FRACTION = {
     "year_holdout":1.0,
 }
 
-NONFIXED_OFFSET = 5000000
-
 FAIL_LOG = PROJECT_ROOT / "Generation" / "failures.log"
 STARTED_LOG = PROJECT_ROOT / "Generation" / "started.log"
 
@@ -55,10 +80,24 @@ SFH_MAX_AREA = 280.0 #cap for SFH area since there is a weird tabula archetype i
 
 EPISCOPE_META = {"a0": "A0", "n0": "n0", "sh_spec": "SH_spec"}
 
-def split_paths(split):
+def split_paths(split: str)-> tuple[Path, Path]:
+    """
+    Returns directories for a data split
+    Args:
+        split: split type i.e. train, val, test etc.
+    """
     return PROJECT_ROOT / "Generation" / f"manifest_{split}.parquet",RESULTS_DIR / split
 
 def episcope_combis(path: str, country: str = "DE", building_types = None)-> dict:
+    """
+    Returns all unique buildingType, buildingAgeBin and ConnectionType Combination from the episcope data
+
+    Args:
+        path: Path to the episcope.csv
+        country: country to select
+        building_types: buildingtypes to select
+    """
+
     if building_types is None:
         building_types = ["SFH", "MFH", "TH", "AB"]
 
@@ -80,15 +119,12 @@ def episcope_combis(path: str, country: str = "DE", building_types = None)-> dic
     res_dict = tzu.to_dict("records")
     return res_dict
 
-def gen_area_ratio(rng, sigma=0.2, lo=0.8, hi=1.3):
-    while True:
-        r = rng.lognormal(0.0, sigma)
-        if lo <= r <= hi:
-            return r
 
-
-#https://episcope.eu/building-typology/country/de/  Statistics of the German Building Stock Source[2]
 def gen_flat_count(buildingtype: str, rng: np.random.Generator) -> int:
+    """
+    Draws typical flat counts for different buildings type based on the german buildidng stock
+    #https://episcope.eu/building-typology/country/de/  Statistics of the German Building Stock Source[2]
+    """
     if buildingtype == "SFH":
         return 1
     elif buildingtype == "TH":
@@ -100,10 +136,16 @@ def gen_flat_count(buildingtype: str, rng: np.random.Generator) -> int:
     else:
         raise ValueError
 
-#https://www.destatis.de/DE/Themen/Gesellschaft-Umwelt/Wohnen/Tabellen/tabelle-wo2-mietwohnungen.html
-#https://www.destatis.de/DE/Themen/Gesellschaft-Umwelt/Wohnen/Tabellen/tabelle-wo2-eigentuemerwohnungen.html
+
 #probs sind für haushalte
 def gen_occs(buildingtype: str, apartment_count: int, rng: np.random.Generator) ->list:
+    """
+    Draws occupancy for each apartment in a building, based on destatis data
+    #https://www.destatis.de/DE/Themen/Gesellschaft-Umwelt/Wohnen/Tabellen/tabelle-wo2-mietwohnungen.html
+    #https://www.destatis.de/DE/Themen/Gesellschaft-Umwelt/Wohnen/Tabellen/tabelle-wo2-eigentuemerwohnungen.html
+    For SFH and TH all occupancies are equally likely, MFH and AB the statistical probabilities are used
+    """
+
     if buildingtype in ("SFH", "TH"):
         return [int(rng.integers(low=1, high=6)) for _ in range(apartment_count)]
 
@@ -127,14 +169,16 @@ def gen_occs(buildingtype: str, apartment_count: int, rng: np.random.Generator) 
                 break
         else:
             num_occs.append(len(probs))
-
-
-
     return num_occs
 
 #only for AB and MFH, SFH and TH are based on the episcope ranges
-#https://www.destatis.de/DE/Themen/Gesellschaft-Umwelt/Wohnen/Tabellen/tabelle-wo4-wohnflaeche.html
+
 def gen_flat_area(occs: list ,rng: np.random.Generator)-> list:
+    """
+    Draws a floor area based on a number of occupants in a flat,
+    probabilities are based on destatis data only for AB and MFH, SFH and TH are based on the episcope area ranges
+    #https://www.destatis.de/DE/Themen/Gesellschaft-Umwelt/Wohnen/Tabellen/tabelle-wo4-wohnflaeche.html
+    """
     area_occ_probs = {
         1: {
             "area": [(20, 39), (40, 59), (60, 79), (80, 99), (100, 119), (120, 139), (140, 200)],
@@ -156,7 +200,7 @@ def gen_flat_area(occs: list ,rng: np.random.Generator)-> list:
     areas = []
 
     for occ in occs:
-        if occ > 4:
+        if occ > 4: #since destaits data only covers up to 4 persons
             occ = 4
 
         res = rng.choice(area_occ_probs[occ]["area"], p=area_occ_probs[occ]["probs"])
@@ -166,7 +210,10 @@ def gen_flat_area(occs: list ,rng: np.random.Generator)-> list:
     return areas
 
 
-def non_leap_years(n, start=2010):
+def non_leap_years(n: int, start:int=2010)->list[int]:
+    """
+    Returns a list of non Leap years in case there arent any years provided in the manifest generation parameters
+    """
     years, y = [], start
     while len(years) < n:
         if not calendar.isleap(y):
@@ -174,9 +221,36 @@ def non_leap_years(n, start=2010):
         y += 1
     return years
 
-def manifest(scenario_reps,seed_reps,episcope_path ,
-             building_types = None,seed=42, out_path=MANIFEST_PATH,
-             overwrite=False, years=None, split="train",fixed_seed_reps=None, years_per_building=None):
+def manifest(scenario_reps: int,
+             seed_reps: int,
+             episcope_path: str | Path ,
+             building_types: list[str] | None = None,
+             seed:int=42,
+             out_path: Path=MANIFEST_PATH,
+             overwrite: bool=False,
+             years: list[int] | None = None,
+             split: str="train",
+             fixed_seed_reps: int | None = None,
+             years_per_building: int | None = None,)->pd.DataFrame:
+    """
+    Generates the manifest which contains the parameters passed into tsib for x amount of simulation runs
+    Args:
+        scenario_reps: The amount of unique parameter(a_ref, n_persons etc) combinations per building archetype
+        seed_reps: The amount of repitiotins of a building archetype with fixed parameters but a different generation, appliance and weather seed
+        episcope_path:Path to the episcope csv
+        building_types: types of buildings
+        seed: seed which controls the random draw of the parameters per building
+        out_path: Path of dir where the manifest parquet is stored
+        overwrite: Wether an existing manifest parquet file should be overwritten
+        years: defines the year for which the tsib simulation is done, impacts only the weekend/weekday/offday dynamic
+        split: wether the manifest is for train, val, test or a holdout set
+        fixed_seed_reps: similar to seed_reps but now the appliance and weather seed is fixed as well so only the generatin seed differs
+        years_per_building: Either 1 or len(years), defines wether a building run is done for each year
+
+    Returns:
+        manifest as a df
+
+    """
     off = SPLITS[split] * SPLIT_STRIDE
 
     if fixed_seed_reps is None:
@@ -338,7 +412,27 @@ def manifest(scenario_reps,seed_reps,episcope_path ,
 
 #Validation
 
-def validate_manifest(manifest: pd.DataFrame, seed_reps: int, split="train", years=None,fixed_seed_reps=None,years_per_building=None) -> None:
+def validate_manifest(
+        manifest: pd.DataFrame,
+        seed_reps: int,
+        split="train",
+        years=None,
+        fixed_seed_reps=None,
+        years_per_building=None) -> None:
+    """
+    Validates the created manifest and checks for inconsistencies or problems in the data
+
+    Args:
+        manifest: manifest
+        seed_reps: he amount of repitiotins of a building archetype with fixed parameters but a different generation, appliance and weather seed
+        split: wether the manifest is for train, val, test or a holdout set
+        years: defines the year for which the tsib simulation is done, impacts only the weekend/weekday/offday dynamic
+        fixed_seed_reps: similar to seed_reps but now the appliance and weather seed is fixed as well so only the generatin seed differs
+        years_per_building: Either 1 or len(years), defines wether a building run is done for each year
+    """
+
+
+
     off = SPLITS[split] * SPLIT_STRIDE
 
     if fixed_seed_reps is None:
@@ -662,6 +756,16 @@ def validate_manifest(manifest: pd.DataFrame, seed_reps: int, split="train", yea
 # generator
 
 def single_run(row: dict, res_dir=RESULTS_DIR)-> tuple[str, str, tuple[str, str]| None]:
+    """
+    Hands the parameters from the manifest to tsib to run the actual simulations. Each result ist
+    written into a temporary file first to ensure that the simulation can be stoped and resumed
+    without risking unfinished files
+
+    Args:
+        row: row from the manifest; represente one building simulations and its parameters
+        res_dir: directory where the resulting h5 file is stored
+    """
+
     run_id = row["run_id"]
     try:
         res_dir = Path(res_dir)
@@ -748,6 +852,10 @@ def single_run(row: dict, res_dir=RESULTS_DIR)-> tuple[str, str, tuple[str, str]
         return run_id, "failed", (str(e), traceback.format_exc())
 
 def progress_checker(manifest: pd.DataFrame, res_dir = RESULTS_DIR)-> list:
+    """
+    Checks in the results directory for existing h5 files and compares them to the manifest
+    to asses which runs need to be simulated.
+    """
     res_dir = Path(res_dir)
     todo = []
     for _, row in manifest.iterrows():
@@ -756,7 +864,10 @@ def progress_checker(manifest: pd.DataFrame, res_dir = RESULTS_DIR)-> list:
             todo.append(row.to_dict())
     return todo
 
-def is_valid_result(path):
+def is_valid_result(path: str)->bool:
+    """
+    Checks for each store simulationrun wether it has the expected format
+    """
     try:
         with pd.HDFStore(path, mode="r") as store:
             if "/timeseries" not in store or "/params" not in store:
@@ -773,7 +884,16 @@ def is_valid_result(path):
     except Exception:
         return False
 
-def manifest_run(manifest_path = MANIFEST_PATH,res_dir = RESULTS_DIR, fail_log = FAIL_LOG,max_cores=20):
+def manifest_run(manifest_path: Path = MANIFEST_PATH,res_dir:Path = RESULTS_DIR, fail_log:Path = FAIL_LOG,max_cores:int=20)->None:
+    """
+    Runs Multiple Simulation runs in parallel
+
+    Args:
+        manifest_path: Path to the manifes file
+        res_dir: Path where the resulting h5 files are stored
+        fail_log: path where the failure log is stored
+        max_cores: number of workers for parallel processing
+    """
     manifest_path = Path(manifest_path)
     res_dir = Path(res_dir)
     fail_log = Path(fail_log)
@@ -799,22 +919,8 @@ def manifest_run(manifest_path = MANIFEST_PATH,res_dir = RESULTS_DIR, fail_log =
 
     print(f"Finished: {done} done, {failed} failed ->  {fail_log}")
 
-# if __name__ == "__main__":
-#     split = "train"
-#     YEARS = [2021, 2022, 2023, 2025, 2026, 2029, 2030]
-#     mpath, rdir = split_paths(split)
-#     man = manifest(scenario_reps=1,seed_reps=1,fixed_seed_reps=1,episcope_path=EPISCOPE_PATH,building_types=["SFH", "MFH", "TH", "AB"],
-#                    seed=42, overwrite=True, years=YEARS,split=split, out_path=mpath, years_per_building=1) #, "MFH", "TH", "AB"
-#     validate_manifest(man, seed_reps=1, fixed_seed_reps=1, years=YEARS,
-#                       years_per_building=1, split=split)
-#     start = time.time()
-#     manifest_run(mpath,res_dir=rdir, fail_log=FAIL_LOG, max_cores=19)
-#     elapsed = time.time() - start
-#     print(f"Total runtime: {datetime.timedelta(seconds=round(elapsed))}")
-# SPLITS = {"train": 0, "val": 1, "test": 2, "building_holdout": 3,"region_holdout": 4, "station_holdout": 5, "year_holdout": 6}
-YEARS_TRAIN = [2021, 2022, 2023, 2025, 2026, 2029, 2030]
-#YEARS_TRAIN = [2021]
-BUILDING_TYPES=["SFH", "MFH", "TH", "AB"]
+YEARS_TRAIN = [2021] #, 2022, 2023, 2025, 2026, 2029, 2030
+BUILDING_TYPES=["SFH"]#, "MFH", "TH", "AB"
 SPLIT_CONFIG = {
     # scenario_reps, seed_reps, fixed_seed_reps, years, years_per_building
     "train":           dict(scenario_reps=250, seed_reps=1, fixed_seed_reps=2,years=YEARS_TRAIN,years_per_building=1,seed=42),
@@ -827,13 +933,13 @@ SPLIT_CONFIG = {
 }
 
 if __name__ == "__main__":
-    splits = ["train", "val", "test","building_holdout","station_holdout","year_holdout"]
-    simulate = False
+    splits = ["train"]#, "val", "test","building_holdout","station_holdout","year_holdout"
+    simulate = True
 
     for split in splits:
         cfg = SPLIT_CONFIG[split]
         mpath, rdir = split_paths(split)
-        man = manifest(episcope_path=EPISCOPE_PATH, building_types=["SFH", "MFH", "TH", "AB"], #, "MFH", "TH", "AB"
+        man = manifest(episcope_path=EPISCOPE_PATH, building_types=BUILDING_TYPES,
                         overwrite=True, split=split, out_path=mpath,**cfg)
         validate_manifest(man, seed_reps=cfg["seed_reps"], fixed_seed_reps=cfg["fixed_seed_reps"],
                           years=cfg["years"], years_per_building=cfg["years_per_building"], split=split)
