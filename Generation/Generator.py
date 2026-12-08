@@ -12,7 +12,7 @@ import time
 import datetime
 import warnings
 import calendar
-
+from tsib.weather.testreferenceyear import holdout_station
 from pathlib import Path
 
 """
@@ -418,7 +418,7 @@ def validate_manifest(
         split="train",
         years=None,
         fixed_seed_reps=None,
-        years_per_building=None) -> None:
+        years_per_building=None,) -> None:
     """
     Validates the created manifest and checks for inconsistencies or problems in the data
 
@@ -431,7 +431,25 @@ def validate_manifest(
         years_per_building: Either 1 or len(years), defines wether a building run is done for each year
     """
 
+    res_dir = RESULTS_DIR / split
+    held = {holdout_station(r) for r in range(1, 16)}
 
+    rows = []
+    for f in res_dir.glob("*.h5"):
+        with pd.HDFStore(f, mode="r") as store:
+            p = store["params"].iloc[0]
+        rows.append({"run_id": f.stem,
+                     "weatherFilepath": p["weatherFilepath"],
+                     "region": p["resolved_climateRegion"]})
+    df = pd.DataFrame(rows)
+
+    df["station"] = df["weatherFilepath"].str.extract(r"TRY20\d\d_(\d+)_")[0]
+    leaks = df[df["station"].isin(held)]
+
+    print(f"{len(df)} runs, {df['station'].nunique()} distinct stations used")
+    print("held-out stations used:", len(leaks))
+    print(leaks[["run_id", "region", "station"]])
+    assert leaks.empty, "holdout stations found in this split"
 
     off = SPLITS[split] * SPLIT_STRIDE
 
@@ -753,6 +771,8 @@ def validate_manifest(
         .sort_index()
     )
 
+
+
 # generator
 
 def single_run(row: dict, res_dir=RESULTS_DIR)-> tuple[str, str, tuple[str, str]| None]:
@@ -815,7 +835,8 @@ def single_run(row: dict, res_dir=RESULTS_DIR)-> tuple[str, str, tuple[str, str]
         full_params["fixed_seeds"] = fixed_seeds
         full_params.update(meta)
 
-        timeseries = bdg.timeseries[["T", "Occupancy Home Active", "Occupancy Home Not Active", "Electricity Load", "Hot Water Load", "Heating Load",]].astype("float32")
+        timeseries = bdg.timeseries[["T","GHI", "DNI", "DHI", "Occupancy Home Active", "Occupancy Home Not Active",
+                                     "Electricity Load", "Hot Water Load", "Heating Load",]].astype("float32")
 
         day_types = bdg.cfg.get("day_types")
 
